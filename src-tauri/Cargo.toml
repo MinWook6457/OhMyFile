@@ -1,0 +1,49 @@
+[package]
+name = "ohmyfile"
+version = "0.1.0"
+description = "OhMyFile - 파일명·본문 초고속 검색기"
+authors = ["OhMyFile"]
+edition = "2021"
+default-run = "ohmyfile"
+
+[lib]
+name = "ohmyfile_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ohmyfile"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+parking_lot = "0.12"
+rayon = "1.10"
+memchr = "2.7"
+regex = "1"
+notify = "6.1"
+tantivy = "0.22"
+encoding_rs = "0.8"
+chardetng = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pdf-extract = "0.7"
+cfb = "0.10"
+flate2 = "1"
+opener = { version = "0.7", features = ["reveal"] }
+dirs = "5"
+unicode-normalization = "0.1"
+fontdb = "0.24.0"
+ttf-parser = "0.25.1"
+tauri-plugin-updater = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
