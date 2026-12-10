@@ -270,13 +270,8 @@ impl ContentService {
         if roots.is_empty() {
             return;
         }
-        let mut pend = self.pending.lock();
-        for p in paths {
-            let pf = fold(&p.to_string_lossy());
-            if roots.iter().any(|r| rel_start(&pf, r).is_some()) {
-                pend.insert(p.clone());
-            }
-        }
+        let resolved: Vec<PathBuf> = paths.iter().filter_map(|p| crate::util::resolve_under_roots(p, &roots)).collect();
+        self.pending.lock().extend(resolved);
     }
 
     fn set_progress(&self, indexing: bool, phase: &str, total: usize) {

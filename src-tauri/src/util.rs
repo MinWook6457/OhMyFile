@@ -91,6 +91,31 @@ pub fn rel_start(path: &str, root: &str) -> Option<usize> {
     }
 }
 
+/// Map a changed path onto the indexed roots. Paths already under a root are returned as is;
+/// otherwise the path is re-read through its real location, e.g. macOS `/var/...` (a symlink)
+/// becomes `/private/var/...`, matching the canonicalized root. A deleted path is resolved via
+/// its nearest existing ancestor. `None` when it is under no root at all.
+pub fn resolve_under_roots(p: &std::path::Path, roots_folded: &[String]) -> Option<std::path::PathBuf> {
+    let under = |q: &std::path::Path| {
+        let f = fold(&q.to_string_lossy());
+        roots_folded.iter().any(|r| rel_start(&f, r).is_some())
+    };
+    if under(p) {
+        return Some(p.to_path_buf());
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut out = std::path::PathBuf::from(strip_verbatim(real.to_string_lossy().into_owned()));
+            out.extend(tail.iter().rev());
+            return under(&out).then_some(out);
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
 pub fn strip_verbatim(s: String) -> String {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -205,5 +230,31 @@ mod tests {
         assert_eq!(ext_of("a.tar.gz"), "gz");
         assert_eq!(ext_of(".bashrc"), "");
         assert_eq!(ext_of("noext"), "");
+    }
+
+    #[test]
+    fn resolves_paths_through_symlinked_roots() {
+        let base = std::env::temp_dir().join(format!("omf_resolve_test_{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let root = normalize_root(&real.to_string_lossy()).unwrap();
+        let roots = vec![fold(&root)];
+
+        // Under the root (also when the file is already gone).
+        let p = std::path::Path::new(&root).join("sub").join("gone.txt");
+        assert_eq!(resolve_under_roots(&p, &roots).as_deref(), Some(p.as_path()));
+        // Outside every root.
+        assert!(resolve_under_roots(&base.join("elsewhere.txt"), &roots).is_none());
+
+        // Through a symlink (unix only: Windows needs extra privileges for symlinks).
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let via = link.join("sub").join("deleted.txt");
+            let got = resolve_under_roots(&via, &roots).expect("resolved through the link");
+            assert_eq!(got, std::path::Path::new(&root).join("sub").join("deleted.txt"));
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 }

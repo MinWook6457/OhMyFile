@@ -3,7 +3,7 @@
 use crate::fileindex::{scan_dir, FileIndex, Row, ScanCtx, ScanNode, SortKey};
 use crate::logln;
 use crate::query::Query;
-use crate::util::{fold, time_secs};
+use crate::util::{fold, resolve_under_roots, time_secs};
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -245,7 +245,7 @@ impl FileService {
     }
 
     /// Reconcile the index with the current state of the given paths (from the watcher).
-    pub fn apply_changes(&self, mut paths: Vec<PathBuf>) {
+    pub fn apply_changes(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -253,9 +253,11 @@ impl FileService {
             self.pending.lock().extend(paths);
             return;
         }
+        let cfg = self.cfg.read().clone();
+        let roots: Vec<String> = cfg.roots.iter().map(|r| fold(r)).collect();
+        let mut paths: Vec<PathBuf> = paths.iter().filter_map(|p| resolve_under_roots(p, &roots)).collect();
         paths.sort_by_key(|p| p.components().count());
         paths.dedup();
-        let cfg = self.cfg.read().clone();
         let ctx = ScanCtx::new(&cfg.exclude);
 
         enum St {
