@@ -729,7 +729,7 @@
   function updatePreview(v) {
     const pv = $('#font-preview');
     pv.style.fontFamily = v.font ? `"${v.font}", var(--font-base)` : '';
-    pv.querySelector('small').textContent = v.font || '기본 글꼴';
+    pv.querySelector('small').textContent = v.font || 'Pretendard (기본)';
   }
 
   ['ui_font', 'ui_size', 'ui_theme'].forEach((n) =>

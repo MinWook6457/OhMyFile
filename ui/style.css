@@ -1,5 +1,15 @@
+/* Bundled default font: Pretendard 1.3.9 (SIL OFL 1.1, see fonts/Pretendard-LICENSE.txt). */
+@font-face {
+  font-family: "Pretendard";
+  src: url("fonts/PretendardVariable.woff2") format("woff2-variations"),
+    url("fonts/PretendardVariable.woff2") format("woff2");
+  font-weight: 45 930;
+  font-style: normal;
+  font-display: block;
+}
+
 :root {
-  --font-base: "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", -apple-system, BlinkMacSystemFont,
+  --font-base: "Pretendard", "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", -apple-system, BlinkMacSystemFont,
     "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   --font: var(--font-base);
   --mono: "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
