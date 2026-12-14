@@ -3,12 +3,23 @@ name: release
 # Push a tag like v0.2.0 (matching the version in src-tauri/Cargo.toml) to publish a release.
 # The release gets the installers, the update packages with their signatures, and latest.json,
 # which installed copies of OhMyFile poll to update themselves.
+#
+# Pushes to main run the same build without publishing anything. A tag build can only restore
+# caches saved on the default branch (not one saved by an earlier tag), so these runs keep the
+# Rust build cache warm and a release recompiles only what changed.
 on:
   push:
+    branches: [main]
     tags: ['v*']
+    paths-ignore: ['**.md', '.gitignore'] # not applied to tag pushes
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   build:
@@ -33,6 +44,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # Only main saves: later tags cannot read a cache saved by a tag, so it would just take space.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-node@v4
         with:
@@ -41,7 +54,13 @@ jobs:
       - name: Test
         run: cargo test --lib --manifest-path src-tauri/Cargo.toml
 
+      # Same cargo build as the release step below, so its compiled crates are what the cache holds.
+      - name: Build (warm the cache, no release)
+        if: github.ref_type != 'tag'
+        run: npx --yes @tauri-apps/cli@2 build --no-bundle ${{ matrix.args }}
+
       - name: Build, sign and publish
+        if: github.ref_type == 'tag'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -64,7 +83,7 @@ jobs:
           updaterJsonPreferNsis: true
 
       - name: Upload portable exe
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

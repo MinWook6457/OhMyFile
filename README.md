@@ -130,6 +130,9 @@ npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin
 3. `.github/workflows/release.yml`이 Windows·macOS를 빌드하고, 설치 파일, 업데이트 파일과 서명,
    `latest.json`을 릴리스에 올립니다. 설치된 앱은 이 `latest.json`을 보고 업데이트합니다.
 
+main에 올릴 때도 같은 워크플로가 릴리스 없이 빌드만 해서 Rust 빌드 캐시를 채워 둡니다.
+GitHub는 태그 빌드가 이전 태그의 캐시를 쓰지 못하게 하므로, 이 캐시 덕분에 릴리스 빌드는 바뀐 부분만 다시 컴파일합니다.
+
 업데이트 서명 키:
 - 저장소 Secrets에 `TAURI_SIGNING_PRIVATE_KEY`(개인 키 내용)와 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`가 있어야 합니다.
 - 공개 키는 `src-tauri/tauri.conf.json`의 `plugins.updater.pubkey`에 들어 있습니다.
