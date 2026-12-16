@@ -4,7 +4,7 @@ use crate::fileindex::{scan_dir, FileIndex, Row, ScanCtx, ScanNode, SortKey};
 use crate::logln;
 use crate::query::Query;
 use crate::util::{fold, resolve_under_roots, time_secs};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -41,6 +41,23 @@ struct LastResult {
     items: Arc<Vec<u32>>,
 }
 
+/// Results of an earlier search, kept so that typing on only has to look at what already matched.
+struct Base {
+    query: Arc<Query>,
+    epoch: u64,
+    rename_gen: u64,
+    /// Nodes the index had at the time; later ones are checked separately.
+    covered: usize,
+    /// Matching ids in name order.
+    items: Arc<Vec<u32>>,
+}
+
+/// Several are kept because a step often builds on an older one: composing 보고 goes
+/// 보 → 복 → 보고, and backspace returns to a shorter query.
+const MAX_BASES: usize = 8;
+/// Total ids held by all of them (4 bytes each).
+const MAX_BASE_ITEMS: usize = 2_000_000;
+
 pub struct FileService {
     index: RwLock<FileIndex>,
     cfg: RwLock<FileCfg>,
@@ -54,6 +71,8 @@ pub struct FileService {
     version: AtomicU64,
     dirty: AtomicBool,
     last: Mutex<Option<LastResult>>,
+    /// Oldest first.
+    bases: Mutex<Vec<Base>>,
     next_id: AtomicU64,
     pending: Mutex<Vec<PathBuf>>,
     pool: rayon::ThreadPool,
@@ -79,6 +98,7 @@ impl FileService {
             version: AtomicU64::new(1),
             dirty: AtomicBool::new(false),
             last: Mutex::new(None),
+            bases: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
             pending: Mutex::new(Vec::new()),
             pool,
@@ -111,6 +131,7 @@ impl FileService {
         // Changed while holding the write lock so readers see index and epoch consistently.
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.version.fetch_add(1, Ordering::SeqCst);
+        self.bases.lock().clear();
     }
 
     /// Load the on-disk cache if it was built for the same roots.
@@ -194,11 +215,15 @@ impl FileService {
     }
 
     pub fn save(&self) {
+        let t0 = Instant::now();
         let ix = self.index.read();
-        if let Err(e) = ix.save(&self.cache_path) {
-            logln!("파일 색인 저장 실패: {e}");
+        match ix.save(&self.cache_path) {
+            Ok(()) => {
+                self.dirty.store(false, Ordering::SeqCst);
+                logln!("파일 색인 저장 ({:.0} ms)", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            Err(e) => logln!("파일 색인 저장 실패: {e}"), // still dirty, so the next save retries
         }
-        self.dirty.store(false, Ordering::SeqCst);
     }
 
     pub fn save_if_dirty(&self) {
@@ -209,24 +234,62 @@ impl FileService {
 
     pub fn search(&self, query: &str, sort: &str, desc: bool) -> SearchResp {
         let t0 = Instant::now();
-        let q = Query::parse(query);
-        if self.index.read().order_needs_update() {
-            self.index.write().update_name_order();
-        }
+        let q = Arc::new(Query::parse(query));
+        let sort = SortKey::parse(sort);
         let (items, epoch) = {
-            let ix = self.index.read();
-            (ix.search(&q, SortKey::parse(sort), desc), self.epoch())
+            let mut ix = self.index.read();
+            let base = self.find_base(&q, &ix);
+            if base.is_none() && ix.order_needs_update() {
+                drop(ix);
+                let mut w = self.index.write();
+                w.update_name_order();
+                ix = RwLockWriteGuard::downgrade(w);
+            }
+            let by_name = Arc::new(match base {
+                Some((items, covered)) => ix.find_within(&q, &items, covered),
+                None => ix.find_all(&q),
+            });
+            self.keep_base(&q, &ix, &by_name);
+            let items = if sort == SortKey::Name && !desc { by_name } else { Arc::new(ix.sorted(&by_name, sort, desc)) };
+            (items, self.epoch())
         };
         let total = items.len();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.last.lock() = Some(LastResult { id, epoch, items: Arc::new(items) });
+        *self.last.lock() = Some(LastResult { id, epoch, items });
         SearchResp {
             id,
             total,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            highlight: q.highlight,
+            highlight: q.highlight.clone(),
             epoch,
             version: self.version(),
+        }
+    }
+
+    /// The smallest earlier result that is certain to contain every match of `q`.
+    fn find_base(&self, q: &Query, ix: &FileIndex) -> Option<(Arc<Vec<u32>>, usize)> {
+        let epoch = self.epoch();
+        let mut bases = self.bases.lock();
+        bases.retain(|b| b.epoch == epoch && b.rename_gen == ix.rename_gen());
+        bases.iter().filter(|b| q.refines(&b.query)).min_by_key(|b| b.items.len()).map(|b| (b.items.clone(), b.covered))
+    }
+
+    fn keep_base(&self, q: &Arc<Query>, ix: &FileIndex, items: &Arc<Vec<u32>>) {
+        // Filtering a large part of the index costs as much as searching all of it.
+        if q.is_empty() || q.depends_on_size() || items.len() > ix.node_count() / 8 {
+            return;
+        }
+        let mut bases = self.bases.lock();
+        bases.retain(|b| !(q.refines(&b.query) && b.query.refines(q)));
+        bases.push(Base {
+            query: q.clone(),
+            epoch: self.epoch(),
+            rename_gen: ix.rename_gen(),
+            covered: ix.node_count(),
+            items: items.clone(),
+        });
+        while bases.len() > MAX_BASES || bases.iter().map(|b| b.items.len()).sum::<usize>() > MAX_BASE_ITEMS {
+            bases.remove(0);
         }
     }
 
@@ -405,6 +468,92 @@ mod tests {
         assert!(svc2.load_cache());
         assert_eq!(svc2.search("문서", "name", false).total, 249);
         drop(svc2);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn typing_reuses_results_and_sees_live_changes() {
+        let base = std::env::temp_dir().join(format!("omf_typing_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        for i in 0..400 {
+            std::fs::write(data.join(format!("기타_{i:03}.txt")), b"x").unwrap();
+        }
+        for n in ["보고서 1.hwp", "보고서 2.hwp", "보고.txt", "복사본.txt"] {
+            std::fs::write(data.join(n), b"x").unwrap();
+        }
+        let root = crate::util::normalize_root(&data.to_string_lossy()).unwrap();
+        let svc = FileService::new(base.join("cache.idx"), FileCfg { roots: vec![root], exclude: vec![] });
+        svc.rescan_blocking();
+        let names = |q: &str, desc: bool| -> Vec<String> {
+            let r = svc.search(q, "name", desc);
+            svc.rows(r.id, 0, 100).rows.into_iter().map(|r| r.name).collect()
+        };
+        assert_eq!(names("보", false).len(), 3);
+        assert_eq!(names("복", false), ["복사본.txt"]);
+        // 보 is still remembered although 복 came in between.
+        let q = Query::parse("보고");
+        assert!(svc.find_base(&q, &svc.index.read()).is_some_and(|(items, _)| items.len() == 3));
+        assert_eq!(names("보고", false).len(), 3);
+
+        // Changes between two keystrokes are in the next result, in order.
+        std::fs::write(data.join("보고서 0.hwp"), b"x").unwrap();
+        std::fs::remove_file(data.join("보고서 2.hwp")).unwrap();
+        svc.apply_changes(vec![data.join("보고서 0.hwp"), data.join("보고서 2.hwp")]);
+        assert_eq!(names("보고서", false), ["보고서 0.hwp", "보고서 1.hwp"]);
+        assert_eq!(names("보고서", true), ["보고서 1.hwp", "보고서 0.hwp"]);
+        assert_eq!(names("보고", false).len(), 3);
+
+        // A rescan renumbers everything: earlier results are dropped.
+        svc.rescan_blocking();
+        assert!(svc.find_base(&q, &svc.index.read()).is_none());
+        assert_eq!(names("보고서", false), ["보고서 0.hwp", "보고서 1.hwp"]);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn saves_only_when_changed() {
+        let base = std::env::temp_dir().join(format!("omf_save_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("a.txt"), b"x").unwrap();
+        let root = crate::util::normalize_root(&data.to_string_lossy()).unwrap();
+        let cache = base.join("cache.idx");
+        let cfg = || FileCfg { roots: vec![root.clone()], exclude: vec![] };
+        let svc = FileService::new(cache.clone(), cfg());
+        svc.rescan_blocking();
+        assert!(cache.exists());
+
+        // Nothing changed since the scan saved: no rewrite.
+        std::fs::remove_file(&cache).unwrap();
+        svc.save_if_dirty();
+        assert!(!cache.exists());
+
+        // A live change is saved once.
+        std::fs::write(data.join("b.txt"), b"x").unwrap();
+        svc.apply_changes(vec![data.join("b.txt")]);
+        svc.save_if_dirty();
+        assert!(cache.exists());
+
+        // Closing before the cache has loaded keeps it intact.
+        FileService::new(cache.clone(), cfg()).save_if_dirty();
+        let again = FileService::new(cache.clone(), cfg());
+        assert!(again.load_cache());
+        assert_eq!(again.counts(), (2, 0));
+
+        // A failed save stays dirty, so a later one writes it.
+        std::fs::write(data.join("c.txt"), b"x").unwrap();
+        svc.apply_changes(vec![data.join("c.txt")]);
+        std::fs::remove_file(&cache).unwrap();
+        let blocker = cache.with_extension("tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        svc.save_if_dirty();
+        assert!(!cache.exists());
+        std::fs::remove_dir(&blocker).unwrap();
+        svc.save_if_dirty();
+        assert!(cache.exists());
         std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "ohmyfile"
-version = "0.1.1"
+version = "0.1.2"
 description = "OhMyFile - 파일명·본문 초고속 검색기"
 authors = ["OhMyFile"]
 edition = "2021"

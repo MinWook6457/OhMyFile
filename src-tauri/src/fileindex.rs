@@ -193,6 +193,8 @@ pub struct FileIndex {
     order_pending: Vec<u32>,
     /// Deleted ids still sitting in `name_order`.
     order_stale: usize,
+    /// Bumped when an existing node changes its name in place (case-only renames).
+    rename_gen: u64,
     files: usize,
     dirs: usize,
 }
@@ -284,6 +286,13 @@ impl FileIndex {
     pub fn order_needs_update(&self) -> bool {
         self.order_dirty || !self.order_pending.is_empty()
     }
+    /// Number of nodes ever added; ids are handed out in order and never reused.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn rename_gen(&self) -> u64 {
+        self.rename_gen
+    }
     #[inline]
     pub fn name(&self, i: u32) -> &str {
         let n = &self.nodes[i as usize];
@@ -369,16 +378,17 @@ impl FileIndex {
             .into_par_iter()
             .filter(|&i| self.nodes[i as usize].flags & (F_DELETED | F_ROOT) == 0)
             .collect();
-        order.par_sort_unstable_by(|&a, &b| self.lower(a).cmp(self.lower(b)).then_with(|| self.name(a).cmp(self.name(b))));
+        order.par_sort_unstable_by(|&a, &b| self.name_cmp(a, b));
         self.name_order = order;
         self.order_dirty = false;
         self.order_pending.clear();
         self.order_stale = 0;
     }
 
+    /// Ids break ties, so the order does not depend on how it was built.
     #[inline]
     fn name_cmp(&self, a: u32, b: u32) -> std::cmp::Ordering {
-        self.lower(a).cmp(self.lower(b)).then_with(|| self.name(a).cmp(self.name(b)))
+        self.lower(a).cmp(self.lower(b)).then_with(|| self.name(a).cmp(self.name(b))).then(a.cmp(&b))
     }
 
     /// Bring `name_order` up to date: merge newly added nodes (binary-search insertion, one
@@ -393,8 +403,12 @@ impl FileIndex {
         }
         let mut add = std::mem::take(&mut self.order_pending);
         add.retain(|&i| self.alive(i));
+        self.name_order = self.merge_by_name(&self.name_order, add);
+    }
+
+    /// Insert `add` (any order) into `old` (in name order).
+    fn merge_by_name(&self, old: &[u32], mut add: Vec<u32>) -> Vec<u32> {
         add.sort_unstable_by(|&a, &b| self.name_cmp(a, b));
-        let old = std::mem::take(&mut self.name_order);
         let mut out = Vec::with_capacity(old.len() + add.len());
         let mut start = 0;
         for &n in &add {
@@ -404,14 +418,13 @@ impl FileIndex {
             start = pos;
         }
         out.extend_from_slice(&old[start..]);
-        self.name_order = out;
+        out
     }
 
-    /// Matching node ids in the requested order. Call `update_name_order` first if needed.
     /// Sort ids (already in name order) by a numeric key, keeping name order among equal keys.
     /// Sorting compact (key, position) pairs avoids random node lookups inside the comparator,
     /// which dominated the time for millions of rows.
-    fn sort_by_u64(&self, ids: Vec<u32>, desc: bool, key: impl Fn(u32) -> u64 + Sync) -> Vec<u32> {
+    fn sort_by_u64(&self, ids: &[u32], desc: bool, key: impl Fn(u32) -> u64 + Sync) -> Vec<u32> {
         let mut keyed: Vec<(u64, u32)> = ids
             .par_iter()
             .enumerate()
@@ -421,24 +434,52 @@ impl FileIndex {
         keyed.into_par_iter().map(|(_, pos)| ids[pos as usize]).collect()
     }
 
-    pub fn search(&self, q: &Query, sort: SortKey, desc: bool) -> Vec<u32> {
-        let mut res: Vec<u32> = if q.is_empty() {
-            self.name_order.par_iter().copied().filter(|&i| self.alive(i)).collect()
+    /// Matching node ids in name order. Call `update_name_order` first if needed.
+    pub fn find_all(&self, q: &Query) -> Vec<u32> {
+        if q.is_empty() {
+            return self.name_order.par_iter().copied().filter(|&i| self.alive(i)).collect();
+        }
+        // Test nodes in memory order (names are laid out the same way, so this streams through
+        // RAM), then pick the hits in name order from a bitmap small enough for the CPU cache.
+        let n = self.nodes.len();
+        let hits: Vec<u64> = (0..n.div_ceil(64))
+            .into_par_iter()
+            .with_min_len(128)
+            .map(|w| {
+                let from = w * 64;
+                (from..(from + 64).min(n)).fold(0u64, |bits, i| {
+                    let hit = self.alive(i as u32) && q.matches(self, i as u32);
+                    bits | (hit as u64) << (i - from)
+                })
+            })
+            .collect();
+        self.name_order.par_iter().copied().filter(|&i| hits[i as usize / 64] >> (i % 64) & 1 == 1).collect()
+    }
+
+    /// Same result as `find_all(q)`, from the results of a query that `q` refines: `base` was
+    /// `find_all` of that query when the index had `covered` nodes. Needs no up-to-date name order.
+    pub fn find_within(&self, q: &Query, base: &[u32], covered: usize) -> Vec<u32> {
+        let hit = |i: &u32| self.alive(*i) && q.matches(self, *i);
+        let kept: Vec<u32> = base.par_iter().copied().filter(hit).collect();
+        let added: Vec<u32> =
+            (covered as u32..self.nodes.len() as u32).into_par_iter().filter(|i| !self.is_root(*i) && hit(i)).collect();
+        if added.is_empty() {
+            kept
         } else {
-            self.name_order.par_iter().copied().filter(|&i| self.alive(i) && q.matches(self, i)).collect()
-        };
-        // `res` is in name order; stable sorts keep names ordered within equal keys.
+            self.merge_by_name(&kept, added)
+        }
+    }
+
+    /// Reorder ids that are in name order; names stay ordered within equal keys.
+    pub fn sorted(&self, ids: &[u32], sort: SortKey, desc: bool) -> Vec<u32> {
         match sort {
-            SortKey::Name => {
-                if desc {
-                    res.reverse();
-                }
-            }
-            SortKey::Size => res = self.sort_by_u64(res, desc, |i| if self.is_dir(i) { 0 } else { self.size(i) }),
+            SortKey::Name if desc => ids.iter().rev().copied().collect(),
+            SortKey::Name => ids.to_vec(),
+            SortKey::Size => self.sort_by_u64(ids, desc, |i| if self.is_dir(i) { 0 } else { self.size(i) }),
             // Order-preserving map of i64 onto u64.
-            SortKey::Modified => res = self.sort_by_u64(res, desc, |i| (self.mtime(i) as u64) ^ (1 << 63)),
+            SortKey::Modified => self.sort_by_u64(ids, desc, |i| (self.mtime(i) as u64) ^ (1 << 63)),
             SortKey::Path => {
-                let mut keyed: Vec<(String, u32)> = res
+                let mut keyed: Vec<(String, u32)> = ids
                     .par_iter()
                     .map(|&i| {
                         let p = self.nodes[i as usize].parent;
@@ -446,13 +487,13 @@ impl FileIndex {
                     })
                     .collect();
                 keyed.par_sort_by(|a, b| a.0.cmp(&b.0));
-                res = keyed.into_iter().map(|(_, i)| i).collect();
+                let mut res: Vec<u32> = keyed.into_iter().map(|(_, i)| i).collect();
                 if desc {
                     res.reverse();
                 }
+                res
             }
         }
-        res
     }
 
     // ---- live updates ----------------------------------------------------------------------
@@ -529,6 +570,7 @@ impl FileIndex {
             self.names.push_str(name);
             self.lowers.push_str(lower);
             self.order_dirty = true;
+            self.rename_gen += 1;
         }
         let n = &mut self.nodes[idx as usize];
         if n.flags & F_DIR == 0 {
@@ -713,7 +755,7 @@ mod tests {
 
     fn names(ix: &FileIndex, q: &str) -> Vec<String> {
         let q = Query::parse(q);
-        ix.search(&q, SortKey::Name, false).into_iter().map(|i| ix.name(i).to_string()).collect()
+        ix.find_all(&q).into_iter().map(|i| ix.name(i).to_string()).collect()
     }
 
     #[test]
@@ -742,11 +784,11 @@ mod tests {
     fn paths_and_sorting() {
         let ix = sample();
         let q = Query::parse("notes");
-        let hit = ix.search(&q, SortKey::Name, false)[0];
+        let hit = ix.find_all(&q)[0];
         let row = ix.row(hit);
         assert_eq!(row.path, format!("{}Docs{}notes.txt", if cfg!(windows) { "C:\\" } else { "/" }, SEP));
         let q = Query::parse("file:");
-        let by_size: Vec<u64> = ix.search(&q, SortKey::Size, true).into_iter().map(|i| ix.size(i)).collect();
+        let by_size: Vec<u64> = ix.sorted(&ix.find_all(&q), SortKey::Size, true).into_iter().map(|i| ix.size(i)).collect();
         assert!(by_size.windows(2).all(|w| w[0] >= w[1]));
     }
 
@@ -776,6 +818,85 @@ mod tests {
         assert_eq!(back.counts(), (6, 1));
         assert_eq!(names(&back, "보고서"), vec!["연간 보고서.hwp"]);
         assert!(names(&back, "img").is_empty());
+    }
+
+    /// Deterministic pseudo-random names built from a few fragments, so queries overlap a lot.
+    fn mixed(n: usize, seed: u64) -> Vec<ScanNode> {
+        const PARTS: [&str; 12] = ["보고", "보고서", "복사", "계획", "Report", "rep", "2026", "임시", "IMG_", "a", "B", " "];
+        const EXTS: [&str; 5] = ["hwp", "pdf", "PDF", "jpg", "txt"];
+        let mut x = seed;
+        let mut rnd = |m: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % m
+        };
+        (0..n)
+            .map(|_| {
+                let name: String = (0..1 + rnd(4)).map(|_| PARTS[rnd(PARTS.len())]).collect();
+                let mut node = leaf(&format!("{name}.{}", EXTS[rnd(EXTS.len())]), rnd(4_000_000) as u64);
+                if rnd(10) == 0 {
+                    node = dir(&name, vec![leaf("보고서 report.hwp", 1), leaf("inner.txt", 2)]);
+                }
+                node
+            })
+            .collect()
+    }
+
+    #[test]
+    fn narrowing_gives_the_same_result_as_a_full_search() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let mut ix = FileIndex::build(vec![(root.to_string(), 0, mixed(3000, 1))]);
+        let path_q = format!("path:보고{SEP}");
+        let queries = [
+            "보", "보고", "보고서", "복", "보고서 2026", "보고서 !임시", "보고 !임", "r", "rep", "report", "report ext:pdf",
+            "rep|보고", "report|보고서", "rep|보", "*.hwp", "*.hwp 보고", "보고*", "보고*.pdf", "ext:pdf", "ext:pdf;hwp",
+            "file:", "file:rep", "folder:", "folder:보고", "보고서 size:>1mb", "regex:^보고", "regex:^보고 ext:pdf", "path:보고",
+            path_q.as_str(), "a?b", "a", "없는이름",
+        ]
+        .map(Query::parse);
+        // Plain per-entry check, independent of the bitmap and of narrowing.
+        let reference = |ix: &FileIndex, q: &Query| -> Vec<u32> {
+            ix.name_order.iter().copied().filter(|&i| ix.alive(i) && q.matches(ix, i)).collect()
+        };
+
+        let covered = ix.node_count();
+        let bases: Vec<Vec<u32>> = queries.iter().map(|q| ix.find_all(q)).collect();
+        for (q, b) in queries.iter().zip(&bases) {
+            assert_eq!(*b, reference(&ix, q));
+        }
+
+        // Live changes after those searches: files come, go and grow.
+        let r = ix.roots[0];
+        for node in mixed(200, 2) {
+            ix.insert_subtree(r, node);
+        }
+        for i in (1..covered as u32).step_by(17) {
+            if ix.alive(i) {
+                ix.remove_subtree(i);
+            }
+        }
+        for i in (2..covered as u32).step_by(13) {
+            if ix.alive(i) {
+                let name = ix.name(i).to_string();
+                ix.update_entry(i, &name, 9_000_000, 5);
+            }
+        }
+        assert!(ix.order_needs_update());
+
+        let mut pairs = 0;
+        let mut narrowed = Vec::new();
+        for (a, q) in queries.iter().enumerate() {
+            for (b, base) in queries.iter().enumerate() {
+                if q.refines(base) && !base.depends_on_size() {
+                    narrowed.push((a, b, ix.find_within(q, &bases[b], covered)));
+                    pairs += 1;
+                }
+            }
+        }
+        ix.update_name_order();
+        for (a, b, got) in narrowed {
+            assert_eq!(got, reference(&ix, &queries[a]), "query {a} from base {b}");
+        }
+        assert!(pairs > 60, "only {pairs} pairs narrowed");
     }
 
     #[test]

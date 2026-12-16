@@ -104,6 +104,8 @@ npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin
 
 문서 추출만 따로 확인: `cargo run --release --example extract -- 파일1.hwp 파일2.pdf`
 
+검색 속도 측정: `cargo run --release --example search_bench -- files.idx C:\` (색인을 만들 때와 같은 폴더를 지정)
+
 ## 설정과 데이터 위치
 
 | | Windows | macOS |
@@ -111,7 +113,7 @@ npx --yes @tauri-apps/cli@^2 build --target universal-apple-darwin
 | 데이터 폴더 | `%LOCALAPPDATA%\com.ohmyfile.desktop` | `~/Library/Application Support/com.ohmyfile.desktop` |
 
 - `settings.json`: 색인할 폴더, 제외 목록, 본문 색인 대상 확장자, 최대 파일 크기
-- `files.idx`: 파일명 색인, `content/`: 본문 색인, `ohmyfile.log`: 로그
+- `files.idx`: 파일명 색인(바뀐 것이 있으면 30분마다와 종료할 때 저장), `content/`: 본문 색인, `ohmyfile.log`: 로그
 - 환경 변수 `OHMYFILE_DATA_DIR`로 데이터 폴더를 바꿀 수 있습니다 (테스트용).
 - 화면 설정(글꼴·크기·테마)은 WebView 저장소에 따로 보관합니다.
 
@@ -146,7 +148,9 @@ GitHub는 태그 빌드가 이전 태그의 캐시를 쓰지 못하게 하므로
 |---|---|
 | 첫 전체 스캔 | 약 67초 |
 | 다음 실행 때 저장된 색인 불러오기 | 1.2~1.9초 |
-| 검색 (`report`, `보고서`, `ext:pdf`, `*.hwp`) | 35~55ms |
+| 새 검색 (`report`, `보고서`, `ext:pdf`, `*.hwp`) | 12~19ms |
+| 이어서 입력 (`보고` → `보고서`, 직전 결과 안에서 검색) | 약 1ms 이하 |
+| 경로 검색 (`windows\sys`) | 약 210ms |
 | 빈 검색어, 406만 개 전체를 이름순 / 수정 날짜순 | 25ms / 100~120ms |
 | 본문 색인 (문서·코드 9,500개, 첫 실행) | 약 43초 |
 

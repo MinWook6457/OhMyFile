@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, Instant};
 
+/// How often live changes are written to the file-name cache. Every save rewrites the whole file
+/// (about 300 MB for 4M entries) and a system drive changes constantly, so this stays rare. After
+/// a crash the startup scan finds whatever was not saved.
+const SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
+
 pub type Emit = Box<dyn Fn(&Status) + Send + Sync>;
 
 #[derive(Serialize, Clone, PartialEq, Default, Debug)]
@@ -230,9 +235,8 @@ impl Engine {
         logln!("종료 중…");
         *self.watcher.lock() = None;
         self.files.cancel_scan();
-        if !self.files.is_scanning() {
-            self.files.save();
-        }
+        // Only when changed: closing before the cache has loaded must not replace it with an empty index.
+        self.files.save_if_dirty();
         if let Some(c) = &self.content {
             c.shutdown();
         }
@@ -286,7 +290,7 @@ fn status_loop(eng: Weak<Engine>, emit: Emit) {
             emit(&st);
             last = Some(st);
         }
-        if last_save.elapsed() > Duration::from_secs(120) {
+        if last_save.elapsed() > SAVE_EVERY {
             e.files.save_if_dirty();
             last_save = Instant::now();
         }

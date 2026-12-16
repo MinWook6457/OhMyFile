@@ -128,6 +128,24 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
     }
+
+    /// Whether everything this query matches is certain to match `base` too, so it can be answered
+    /// by filtering the results of `base`. May say no when the answer is yes, never the reverse.
+    pub fn refines(&self, base: &Query) -> bool {
+        base.terms.iter().all(|b| {
+            self.terms.iter().any(|t| match (t.neg, b.neg) {
+                (false, false) => t.kind.implies(&b.kind),
+                // "not t" gives "not b" when b gives t.
+                (true, true) => b.kind.implies(&t.kind),
+                _ => false,
+            })
+        })
+    }
+
+    /// Whether a live metadata update (a new size) can make an existing entry start to match.
+    pub fn depends_on_size(&self) -> bool {
+        self.terms.iter().any(|t| t.kind.depends_on_size())
+    }
 }
 
 fn parse_atom(raw: &str, literal: bool, hl: &mut Vec<String>) -> Kind {
@@ -219,6 +237,30 @@ impl Wild {
             }
         }
     }
+
+    /// `needle` is part of a literal piece of the pattern, so every match contains it.
+    fn contains(&self, needle: &[u8]) -> bool {
+        match self {
+            Wild::Re(_) => false,
+            Wild::Glob { first, mids, last } => {
+                has(first, needle) || has(last, needle) || mids.iter().any(|m| has(m.needle(), needle))
+            }
+        }
+    }
+
+    fn same(&self, other: &Wild) -> bool {
+        match (self, other) {
+            (Wild::Re(a), Wild::Re(b)) => a.as_str() == b.as_str(),
+            (Wild::Glob { first: f1, mids: m1, last: l1 }, Wild::Glob { first: f2, mids: m2, last: l2 }) => {
+                f1 == f2 && l1 == l2 && m1.iter().map(|m| m.needle()).eq(m2.iter().map(|m| m.needle()))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 fn wildcard(pat: &str, anchor_start: bool) -> Option<Wild> {
@@ -290,6 +332,33 @@ impl Kind {
         }
     }
 
+    /// Every entry matching `self` also matches `b` (conservative: `false` when unsure).
+    fn implies(&self, b: &Kind) -> bool {
+        match (self, b) {
+            (Kind::Nothing, _) => true,
+            (Kind::Any(v), _) => v.iter().all(|k| k.implies(b)),
+            (_, Kind::All(v)) => v.iter().all(|k| self.implies(k)),
+            (_, Kind::Any(v)) => v.iter().any(|k| self.implies(k)),
+            (Kind::All(v), _) => v.iter().any(|k| k.implies(b)),
+            // A path ends with the name, so a name match is a path match as well.
+            (Kind::Name(x), Kind::Name(y) | Kind::Path(y)) | (Kind::Path(x), Kind::Path(y)) => has(x.needle(), y.needle()),
+            (Kind::NameWild(w), Kind::Name(y) | Kind::Path(y)) | (Kind::PathWild(w), Kind::Path(y)) => w.contains(y.needle()),
+            (Kind::NameWild(x), Kind::NameWild(y)) | (Kind::PathWild(x), Kind::PathWild(y)) => x.same(y),
+            (Kind::NameRegex(x), Kind::NameRegex(y)) => x.as_str() == y.as_str(),
+            (Kind::Ext(x), Kind::Ext(y)) => x.iter().all(|e| y.contains(e)),
+            (Kind::Ext(_) | Kind::Files, Kind::Files) | (Kind::Dirs, Kind::Dirs) => true,
+            _ => false,
+        }
+    }
+
+    fn depends_on_size(&self) -> bool {
+        match self {
+            Kind::Size(..) => true,
+            Kind::Any(v) | Kind::All(v) => v.iter().any(|k| k.depends_on_size()),
+            _ => false,
+        }
+    }
+
     #[inline]
     fn eval(&self, ix: &FileIndex, i: u32, path: &mut Option<String>) -> bool {
         match self {
@@ -348,6 +417,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refinement_rules() {
+        let refines = |new: &str, old: &str| Query::parse(new).refines(&Query::parse(old));
+        for (new, old) in [
+            ("보고서", "보고"),
+            ("report", "REP"),
+            ("report 2026", "report 20"),
+            ("보고서 ext:hwp", "보고서"),
+            ("jpg|png", "jpg|pn"),
+            ("jpg", "jpg|png"),
+            ("보고*", "보고"),
+            ("*.hwp 계획", "*.hwp"),
+            ("ext:pdf", "ext:hwp;pdf"),
+            ("ext:pdf", "file:"),
+            ("file:report", "file:rep"),
+            ("보고서 !임시 초안", "보고 !임시"),
+            ("!임", "!임시"),
+            ("path:docs2", "path:docs"),
+            ("docs", "path:docs"),
+            ("보고서", "보고서"),
+        ] {
+            assert!(refines(new, old), "{new:?} should refine {old:?}");
+        }
+        for (new, old) in [
+            ("보고", "보고서"),
+            ("복", "보"),
+            ("보고서 !임시", "보고서 !임"),
+            ("보고서", "보고서 !임시"),
+            ("!보고서", "보고"),
+            ("jpg|png", "jpg"),
+            ("*보고서", "*보고"),
+            ("ab?cd", "ab"),
+            ("ext:pdf", "ext:pd"),
+            ("path:docs", "docs"),
+            ("folder:", "file:"),
+        ] {
+            assert!(!refines(new, old), "{new:?} must not refine {old:?}");
+        }
+        assert!(Query::parse("a size:>1mb").depends_on_size());
+        assert!(!Query::parse("a ext:pdf").depends_on_size());
     }
 
     #[test]
